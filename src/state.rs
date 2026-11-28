@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -15,10 +15,10 @@ pub struct User {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateChannel {
     pub id: String,
-    pub r#type: u8, // 1 = DM, 3 = Group DM
+    pub r#type: u8,
     pub recipients: Vec<User>,
     pub last_message_id: Option<String>,
-    pub name: Option<String>, // Group DM name
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,12 +28,23 @@ pub struct Guild {
     pub icon: Option<String>,
     pub owner_id: Option<String>,
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub members: Vec<GuildMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GuildMember {
+    pub user: Option<User>,
+    pub nick: Option<String>,
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub joined_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
-    pub r#type: u8, // 0 text, 2 voice, 4 category, etc.
+    pub r#type: u8,
     pub name: Option<String>,
     pub parent_id: Option<String>,
     pub position: Option<i64>,
@@ -52,7 +63,7 @@ pub struct Message {
     pub referenced_message: Option<Box<Message>>,
     pub attachments: Vec<Attachment>,
     #[serde(default)]
-    pub pending: bool, // optimistic UI flag
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +73,10 @@ pub struct Attachment {
     pub url: String,
     pub size: u64,
     pub content_type: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +84,35 @@ pub struct TypingIndicator {
     pub user_id: String,
     pub channel_id: String,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenImage {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub rgba: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickyNote {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub color_idx: usize,
+    pub pos: Option<[f32; 2]>,
+    pub open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatPane {
+    pub channel_id: Option<String>,
+    pub draft: String,
+    pub scroll_to_bottom: bool,
 }
 
 #[derive(Debug, Default)]
@@ -79,25 +123,38 @@ pub struct AppState {
     pub resume_gateway_url: Option<String>,
     pub sequence: Option<u64>,
 
-    // Navigation
-    pub selected_guild_id: Option<String>, // None = Home / DMs
+    pub selected_guild_id: Option<String>,
     pub selected_channel_id: Option<String>,
 
-    // Data
     pub private_channels: Vec<PrivateChannel>,
     pub guilds: Vec<Guild>,
-    pub messages: HashMap<String, Vec<Message>>, // channel_id -> messages (newest last)
+    pub messages: HashMap<String, Vec<Message>>,
     pub typing: Vec<TypingIndicator>,
 
-    // UI helpers
     pub message_draft: String,
     pub status: String,
     pub connected: bool,
 
-    // Voice (Phase 3)
     pub voice_channel_id: Option<String>,
     pub self_mute: bool,
     pub self_deaf: bool,
+
+    pub chat_panes: Vec<ChatPane>,
+    pub focused_pane: usize,
+
+    pub open_images: Vec<OpenImage>,
+    pub show_image_area: bool,
+
+    pub sticky_notes: Vec<StickyNote>,
+    pub show_sticky_panel: bool,
+
+    pub show_member_list: bool,
+    pub pinned_member_ids: HashSet<String>,
+    pub friend_ids: HashSet<String>,
+    pub friends_on_top: bool,
+    pub local_nicknames: HashMap<String, String>,
+    pub user_notes: HashMap<String, String>,
+    pub relationships: Vec<(String, u8)>,
 }
 
 impl AppState {
@@ -105,6 +162,15 @@ impl AppState {
         Self {
             token,
             status: "Connecting…".into(),
+            chat_panes: vec![ChatPane {
+                channel_id: None,
+                draft: String::new(),
+                scroll_to_bottom: true,
+            }],
+            focused_pane: 0,
+            show_member_list: true,
+            friends_on_top: true,
+            show_image_area: true,
             ..Default::default()
         }
     }
@@ -115,19 +181,23 @@ impl AppState {
             .unwrap_or_else(|| user.username.clone())
     }
 
+    pub fn display_name_local(&self, user: &User) -> String {
+        if let Some(nick) = self.local_nicknames.get(&user.id) {
+            return nick.clone();
+        }
+        Self::display_name(user)
+    }
+
     pub fn channel_name(&self, channel_id: &str) -> String {
         if let Some(pc) = self.private_channels.iter().find(|c| c.id == channel_id) {
             if pc.r#type == 3 {
-                return pc
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| {
-                        pc.recipients
-                            .iter()
-                            .map(Self::display_name)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    });
+                return pc.name.clone().unwrap_or_else(|| {
+                    pc.recipients
+                        .iter()
+                        .map(Self::display_name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
             }
             if let Some(r) = pc.recipients.first() {
                 return Self::display_name(r);
@@ -140,5 +210,65 @@ impl AppState {
             }
         }
         "Unknown".into()
+    }
+
+    pub fn is_image_attachment(att: &Attachment) -> bool {
+        if let Some(ct) = &att.content_type {
+            return ct.starts_with("image/");
+        }
+        let lower = att.filename.to_lowercase();
+        lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".bmp")
+    }
+
+    pub fn ensure_pane_count(&mut self, n: usize) {
+        let n = n.clamp(1, 4);
+        while self.chat_panes.len() < n {
+            self.chat_panes.push(ChatPane {
+                channel_id: None,
+                draft: String::new(),
+                scroll_to_bottom: true,
+            });
+        }
+        while self.chat_panes.len() > n {
+            self.chat_panes.pop();
+        }
+        if self.focused_pane >= self.chat_panes.len() {
+            self.focused_pane = 0;
+        }
+    }
+
+    pub fn add_sticky(&mut self) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let idx = self.sticky_notes.len() % 6;
+        self.sticky_notes.push(StickyNote {
+            id,
+            title: "Note".into(),
+            body: String::new(),
+            color_idx: idx,
+            pos: None,
+            open: true,
+        });
+    }
+
+    pub fn open_image_viewer(&mut self, att: &Attachment) {
+        if self.open_images.iter().any(|i| i.url == att.url) {
+            return;
+        }
+        self.open_images.push(OpenImage {
+            id: att.id.clone(),
+            url: att.url.clone(),
+            filename: att.filename.clone(),
+            rgba: None,
+            width: att.width.unwrap_or(0),
+            height: att.height.unwrap_or(0),
+            loading: true,
+            error: None,
+        });
+        self.show_image_area = true;
     }
 }
