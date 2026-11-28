@@ -3,5 +3,5 @@
 pub mod remote_auth;
 pub mod store;
 
-pub use remote_auth::{run_remote_auth, RemoteAuthEvent, RemoteAuthError};
+pub use remote_auth::RemoteAuthEvent;
 pub use store::{load_token, save_token, clear_token};

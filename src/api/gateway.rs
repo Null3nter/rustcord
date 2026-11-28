@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
-use url::Url;
 
 const GATEWAY_URL: &str =
     "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
@@ -50,331 +49,217 @@ async fn connect_and_run(
             .unwrap_or_else(|| GATEWAY_URL.to_string())
     };
 
-    let (ws_stream, _) = connect_async(Url::parse(&url)?).await?;
+    // tokio-tungstenite 0.24: pass &str / String, not url::Url
+    let (ws_stream, _) = connect_async(url.as_str()).await?;
     let (mut write, mut read) = ws_stream.split();
 
-    // Single persistent zlib context for the entire connection
     let mut inflater = Decompress::new(true);
     let mut inflate_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-    // Heartbeat channel
-    let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<Option<u64>>();
+    let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<()>();
+    let mut heartbeat_interval_ms: u64 = 41250;
+    let mut sequence: Option<u64> = state.read().sequence;
+    let mut session_id = state.read().session_id.clone();
+    let token = state.read().token.clone();
 
-    let mut heartbeat_task = None;
+    // Identify or Resume
+    let identify = if let (Some(sid), Some(seq)) = (session_id.clone(), sequence) {
+        json!({
+            "op": 6,
+            "d": {
+                "token": token,
+                "session_id": sid,
+                "seq": seq
+            }
+        })
+    } else {
+        json!({
+            "op": 2,
+            "d": {
+                "token": token,
+                "properties": {
+                    "os": std::env::consts::OS,
+                    "browser": "rustcord",
+                    "device": "rustcord"
+                },
+                "compress": false,
+                "intents": 53608447
+            }
+        })
+    };
+
     let mut identified = false;
 
-    while let Some(msg) = read.next().await {
-        let msg = msg?;
-
-        let payload: Value = match msg {
-            WsMessage::Binary(data) => {
-                // Append to continuous zlib stream
-                inflate_buf.extend_from_slice(&data);
-
-                // Check for Z_SYNC_FLUSH suffix 00 00 ff ff
-                if inflate_buf.len() >= 4
-                    && inflate_buf[inflate_buf.len() - 4..] == [0x00, 0x00, 0xff, 0xff]
-                {
-                    let mut out = Vec::with_capacity(inflate_buf.len() * 4);
-                    inflater.decompress_vec(
-                        &inflate_buf,
-                        &mut out,
-                        flate2::FlushDecompress::Sync,
-                    )?;
-                    inflate_buf.clear();
-                    serde_json::from_slice(&out)?
-                } else {
-                    continue; // wait for more data / flush
-                }
-            }
-            WsMessage::Text(text) => serde_json::from_str(&text)?,
-            WsMessage::Close(_) => break,
-            _ => continue,
-        };
-
-        let op = payload["op"].as_u64().unwrap_or(999);
-        if let Some(s) = payload["s"].as_u64() {
-            state.write().sequence = Some(s);
-        }
-
-        match op {
-            10 => {
-                // Hello
-                let interval = payload["d"]["heartbeat_interval"]
-                    .as_u64()
-                    .unwrap_or(41250);
-                log::info!("Hello received, heartbeat interval = {interval} ms");
-
-                // Spawn heartbeat task with initial jitter
-                let tx = hb_tx.clone();
-                let state_hb = Arc::clone(&state);
-                heartbeat_task = Some(tokio::spawn(async move {
-                    let jitter = (interval as f64 * 0.1 * rand_factor()) as u64;
-                    tokio::time::sleep(Duration::from_millis(jitter)).await;
-                    loop {
-                        let seq = state_hb.read().sequence;
-                        let _ = tx.send(seq);
-                        tokio::time::sleep(Duration::from_millis(interval)).await;
-                    }
-                }));
-
-                // Identify or Resume
-                let identify_or_resume = {
-                    let s = state.read();
-                    if let (Some(session_id), Some(seq)) = (&s.session_id, s.sequence) {
-                        json!({
-                            "op": 6,
-                            "d": {
-                                "token": s.token,
-                                "session_id": session_id,
-                                "seq": seq
-                            }
-                        })
-                    } else {
-                        json!({
-                            "op": 2,
-                            "d": {
-                                "token": s.token,
-                                "properties": {
-                                    "os": "Windows",
-                                    "browser": "Chrome",
-                                    "device": "",
-                                    "system_locale": "en-US",
-                                    "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                    "browser_version": "131.0.0.0",
-                                    "os_version": "10",
-                                    "referrer": "",
-                                    "referring_domain": "",
-                                    "referrer_current": "",
-                                    "referring_domain_current": "",
-                                    "release_channel": "stable",
-                                    "client_build_number": 350000,
-                                    "client_event_source": null
-                                },
-                                "presence": {
-                                    "status": "online",
-                                    "since": 0,
-                                    "activities": [],
-                                    "afk": false
-                                },
-                                "compress": false,
-                                "client_state": {
-                                    "guild_versions": {}
-                                }
-                            }
-                        })
-                    }
-                };
-
-                write
-                    .send(WsMessage::Text(identify_or_resume.to_string().into()))
-                    .await?;
-                identified = true;
-            }
-            11 => {
-                // Heartbeat ACK
-                log::trace!("Heartbeat ACK");
-            }
-            7 => {
-                // Reconnect
-                log::info!("Received Reconnect opcode");
-                break;
-            }
-            9 => {
-                // Invalid Session
-                let resumable = payload["d"].as_bool().unwrap_or(false);
-                log::warn!("Invalid Session (resumable={resumable})");
-                if !resumable {
-                    let mut s = state.write();
-                    s.session_id = None;
-                    s.sequence = None;
-                }
-                break;
-            }
-            0 => {
-                // Dispatch
-                let t = payload["t"].as_str().unwrap_or("");
-                let d = &payload["d"];
-                handle_dispatch(t, d, &state, &ctx_handle).await;
-            }
-            _ => {
-                log::debug!("Unhandled opcode {op}");
-            }
-        }
-
-        // Drain any pending heartbeats
-        while let Ok(seq) = hb_rx.try_recv() {
-            let hb = json!({
-                "op": 1,
-                "d": seq
-            });
-            write.send(WsMessage::Text(hb.to_string().into())).await?;
-        }
-    }
-
-    if let Some(task) = heartbeat_task {
-        task.abort();
-    }
-
-    Ok(())
-}
-
-fn rand_factor() -> f64 {
-    // Simple non-crypto jitter factor 0.0..1.0
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut h = DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .hash(&mut h);
-    (h.finish() % 1000) as f64 / 1000.0
-}
-
-async fn handle_dispatch(
-    event: &str,
-    d: &Value,
-    state: &Arc<RwLock<AppState>>,
-    ctx_handle: &Arc<Mutex<Option<egui::Context>>>,
-) {
-    match event {
-        "READY" => {
-            log::info!("READY received");
-            let mut s = state.write();
-
-            if let Some(user) = d.get("user") {
-                if let Ok(u) = serde_json::from_value::<User>(user.clone()) {
-                    s.user = Some(u);
-                }
-            }
-
-            s.session_id = d["session_id"].as_str().map(str::to_string);
-            s.resume_gateway_url = d["resume_gateway_url"].as_str().map(|u| {
-                // Ensure query params
-                if u.contains('?') {
-                    format!("{u}&encoding=json&compress=zlib-stream")
-                } else {
-                    format!("{u}/?v=10&encoding=json&compress=zlib-stream")
-                }
-            });
-
-            // Private channels (DMs + Group DMs)
-            if let Some(arr) = d["private_channels"].as_array() {
-                s.private_channels.clear();
-                for pc in arr {
-                    if let Ok(ch) = serde_json::from_value::<PrivateChannel>(pc.clone()) {
-                        s.private_channels.push(ch);
-                    }
-                }
-                // Sort by last_message_id descending (newer first)
-                s.private_channels.sort_by(|a, b| {
-                    b.last_message_id
-                        .cmp(&a.last_message_id)
-                });
-            }
-
-            // Guilds (partial in READY for large guilds; full channel list often present)
-            if let Some(arr) = d["guilds"].as_array() {
-                s.guilds.clear();
-                for g in arr {
-                    let id = g["id"].as_str().unwrap_or("").to_string();
-                    let name = g["name"].as_str().unwrap_or("Unknown").to_string();
-                    let icon = g["icon"].as_str().map(str::to_string);
-                    let owner_id = g["owner_id"].as_str().map(str::to_string);
-                    let mut channels = Vec::new();
-                    if let Some(chs) = g["channels"].as_array() {
-                        for c in chs {
-                            if let Ok(ch) = serde_json::from_value::<Channel>(c.clone()) {
-                                channels.push(ch);
+    loop {
+        tokio::select! {
+            msg = read.next() => {
+                let Some(msg) = msg else { break; };
+                let msg = msg?;
+                match msg {
+                    WsMessage::Binary(data) => {
+                        inflate_buf.extend_from_slice(&data);
+                        // Z_SYNC_FLUSH trailer
+                        if data.len() >= 4 && data[data.len()-4..] == [0x00, 0x00, 0xff, 0xff] {
+                            let mut out = Vec::with_capacity(64 * 1024);
+                            let _ = inflater.decompress_vec(&inflate_buf, &mut out, flate2::FlushDecompress::Sync);
+                            inflate_buf.clear();
+                            if let Ok(text) = std::str::from_utf8(&out) {
+                                handle_payload(text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
                             }
                         }
                     }
-                    s.guilds.push(Guild {
-                        id,
-                        name,
-                        icon,
-                        owner_id,
-                        channels,
-                    });
-                }
-            }
-
-            s.connected = true;
-            s.status = "Connected".into();
-            drop(s);
-            request_repaint(ctx_handle);
-        }
-        "MESSAGE_CREATE" => {
-            if let Ok(msg) = serde_json::from_value::<Message>(d.clone()) {
-                let mut s = state.write();
-                let list = s.messages.entry(msg.channel_id.clone()).or_default();
-                // Replace optimistic pending message if nonce matches
-                if let Some(nonce) = &msg.nonce {
-                    if let Some(pos) = list.iter().position(|m| m.nonce.as_deref() == Some(nonce)) {
-                        list[pos] = msg;
-                    } else {
-                        list.push(msg);
+                    WsMessage::Text(text) => {
+                        handle_payload(&text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
                     }
-                } else {
-                    list.push(msg);
+                    WsMessage::Close(_) => break,
+                    _ => {}
                 }
-                drop(s);
-                request_repaint(ctx_handle);
             }
-        }
-        "MESSAGE_UPDATE" => {
-            if let Ok(msg) = serde_json::from_value::<Message>(d.clone()) {
-                let mut s = state.write();
-                if let Some(list) = s.messages.get_mut(&msg.channel_id) {
-                    if let Some(pos) = list.iter().position(|m| m.id == msg.id) {
-                        list[pos] = msg;
-                    }
-                }
-                drop(s);
-                request_repaint(ctx_handle);
+            _ = hb_rx.recv() => {
+                let hb = json!({"op": 1, "d": sequence});
+                write.send(WsMessage::Text(hb.to_string().into())).await?;
             }
-        }
-        "MESSAGE_DELETE" => {
-            let channel_id = d["channel_id"].as_str().unwrap_or("");
-            let message_id = d["id"].as_str().unwrap_or("");
-            let mut s = state.write();
-            if let Some(list) = s.messages.get_mut(channel_id) {
-                list.retain(|m| m.id != message_id);
-            }
-            drop(s);
-            request_repaint(ctx_handle);
-        }
-        "TYPING_START" => {
-            let user_id = d["user_id"].as_str().unwrap_or("").to_string();
-            let channel_id = d["channel_id"].as_str().unwrap_or("").to_string();
-            let expires = chrono::Utc::now() + chrono::Duration::seconds(10);
-            let mut s = state.write();
-            s.typing.retain(|t| t.user_id != user_id || t.channel_id != channel_id);
-            s.typing.push(TypingIndicator {
-                user_id,
-                channel_id,
-                expires_at: expires,
-            });
-            drop(s);
-            request_repaint(ctx_handle);
-        }
-        "CHANNEL_CREATE" => {
-            // New DM / Group DM
-            if let Ok(pc) = serde_json::from_value::<PrivateChannel>(d.clone()) {
-                let mut s = state.write();
-                if !s.private_channels.iter().any(|c| c.id == pc.id) {
-                    s.private_channels.insert(0, pc);
-                }
-                drop(s);
-                request_repaint(ctx_handle);
-            }
-        }
-        _ => {
-            log::trace!("Unhandled dispatch: {event}");
         }
     }
+    Ok(())
+}
+
+async fn handle_payload(
+    text: &str,
+    state: &Arc<RwLock<AppState>>,
+    ctx_handle: &Arc<Mutex<Option<egui::Context>>>,
+    write: &mut (impl SinkExt<WsMessage> + Unpin),
+    sequence: &mut Option<u64>,
+    session_id: &mut Option<String>,
+    heartbeat_interval_ms: &mut u64,
+    hb_tx: &mpsc::UnboundedSender<()>,
+    identified: &mut bool,
+    identify: &Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    <(impl SinkExt<WsMessage> + Unpin) as futures_util::Sink<WsMessage>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    let v: Value = serde_json::from_str(text)?;
+    if let Some(s) = v["s"].as_u64() {
+        *sequence = Some(s);
+        state.write().sequence = Some(s);
+    }
+    let op = v["op"].as_i64().unwrap_or(-1);
+    match op {
+        10 => { // Hello
+            *heartbeat_interval_ms = v["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
+            let interval = *heartbeat_interval_ms;
+            let tx = hb_tx.clone();
+            tokio::spawn(async move {
+                // jitter
+                tokio::time::sleep(Duration::from_millis(interval / 2)).await;
+                loop {
+                    let _ = tx.send(());
+                    tokio::time::sleep(Duration::from_millis(interval)).await;
+                }
+            });
+            if !*identified {
+                write.send(WsMessage::Text(identify.to_string().into())).await?;
+                *identified = true;
+            }
+        }
+        0 => { // Dispatch
+            let t = v["t"].as_str().unwrap_or("");
+            let d = &v["d"];
+            match t {
+                "READY" => {
+                    let mut s = state.write();
+                    s.connected = true;
+                    s.status = "Connected".into();
+                    if let Some(sid) = d["session_id"].as_str() {
+                        s.session_id = Some(sid.to_string());
+                        *session_id = Some(sid.to_string());
+                    }
+                    if let Some(url) = d["resume_gateway_url"].as_str() {
+                        s.resume_gateway_url = Some(format!("{url}/?v=10&encoding=json&compress=zlib-stream"));
+                    }
+                    if let Ok(user) = serde_json::from_value::<User>(d["user"].clone()) {
+                        s.user = Some(user);
+                    }
+                    if let Ok(pcs) = serde_json::from_value::<Vec<PrivateChannel>>(d["private_channels"].clone()) {
+                        s.private_channels = pcs;
+                    }
+                    if let Some(guilds) = d["guilds"].as_array() {
+                        s.guilds.clear();
+                        for g in guilds {
+                            if let Ok(mut guild) = serde_json::from_value::<Guild>(g.clone()) {
+                                if guild.channels.is_empty() {
+                                    // channels may arrive later via GUILD_CREATE
+                                }
+                                s.guilds.push(guild);
+                            }
+                        }
+                    }
+                    drop(s);
+                    request_repaint(ctx_handle);
+                }
+                "GUILD_CREATE" => {
+                    if let Ok(guild) = serde_json::from_value::<Guild>(d.clone()) {
+                        let mut s = state.write();
+                        if let Some(existing) = s.guilds.iter_mut().find(|g| g.id == guild.id) {
+                            *existing = guild;
+                        } else {
+                            s.guilds.push(guild);
+                        }
+                        drop(s);
+                        request_repaint(ctx_handle);
+                    }
+                }
+                "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
+                    if let Ok(msg) = serde_json::from_value::<Message>(d.clone()) {
+                        let mut s = state.write();
+                        let entry = s.messages.entry(msg.channel_id.clone()).or_default();
+                        if let Some(pos) = entry.iter().position(|m| m.id == msg.id) {
+                            entry[pos] = msg;
+                        } else {
+                            entry.push(msg);
+                        }
+                        drop(s);
+                        request_repaint(ctx_handle);
+                    }
+                }
+                "MESSAGE_DELETE" => {
+                    if let (Some(cid), Some(mid)) = (d["channel_id"].as_str(), d["id"].as_str()) {
+                        let mut s = state.write();
+                        if let Some(entry) = s.messages.get_mut(cid) {
+                            entry.retain(|m| m.id != mid);
+                        }
+                        drop(s);
+                        request_repaint(ctx_handle);
+                    }
+                }
+                "TYPING_START" => {
+                    if let (Some(cid), Some(uid)) = (d["channel_id"].as_str(), d["user_id"].as_str()) {
+                        let mut s = state.write();
+                        s.typing.push(TypingIndicator {
+                            channel_id: cid.into(),
+                            user_id: uid.into(),
+                            timestamp: chrono::Utc::now(),
+                        });
+                        drop(s);
+                        request_repaint(ctx_handle);
+                    }
+                }
+                _ => {}
+            }
+        }
+        7 => { // Reconnect
+            return Err("server requested reconnect".into());
+        }
+        9 => { // Invalid session
+            state.write().session_id = None;
+            state.write().sequence = None;
+            return Err("invalid session".into());
+        }
+        11 => {} // Heartbeat ACK
+        _ => {}
+    }
+    Ok(())
 }
 
 fn request_repaint(ctx_handle: &Arc<Mutex<Option<egui::Context>>>) {
@@ -383,7 +268,6 @@ fn request_repaint(ctx_handle: &Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
-/// Helper used by the UI to fetch history when a channel is selected.
 pub async fn load_channel_history(
     state: Arc<RwLock<AppState>>,
     channel_id: String,
@@ -391,24 +275,17 @@ pub async fn load_channel_history(
 ) {
     let token = state.read().token.clone();
     let client = RestClient::new(&token);
-
-    match client.get_messages(&channel_id, 50, before.as_deref()).await {
+    match client.get_messages(&channel_id, before.as_deref(), 50).await {
         Ok(msgs) => {
             let mut s = state.write();
-            let list = s.messages.entry(channel_id).or_default();
-            if before.is_some() {
-                // Prepend older messages
-                let mut combined = msgs;
-                combined.append(list);
-                *list = combined;
-            } else if list.is_empty() {
-                *list = msgs;
+            let entry = s.messages.entry(channel_id).or_default();
+            for m in msgs.into_iter().rev() {
+                if !entry.iter().any(|e| e.id == m.id) {
+                    entry.insert(0, m);
+                }
             }
         }
-        Err(e) => {
-            log::error!("Failed to load messages: {e}");
-            state.write().status = format!("Failed to load messages: {e}");
-        }
+        Err(e) => log::warn!("history load failed: {e}"),
     }
 }
 
@@ -417,51 +294,49 @@ pub async fn send_message(
     channel_id: String,
     content: String,
 ) {
-    let (token, nonce, author) = {
-        let s = state.read();
-        (
-            s.token.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            s.user.clone(),
-        )
-    };
-
-    // Optimistic pending message
-    if let Some(author) = author {
-        let pending = Message {
+    let token = state.read().token.clone();
+    let client = RestClient::new(&token);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    // Optimistic
+    {
+        let mut s = state.write();
+        let author = s.user.clone().unwrap_or(User {
+            id: "0".into(),
+            username: "You".into(),
+            discriminator: None,
+            global_name: None,
+            avatar: None,
+            bot: None,
+        });
+        s.messages.entry(channel_id.clone()).or_default().push(Message {
             id: format!("pending-{nonce}"),
             channel_id: channel_id.clone(),
             author,
             content: content.clone(),
             timestamp: chrono::Utc::now(),
             edited_timestamp: None,
-            nonce: Some(nonce.clone()),
-            referenced_message: None,
             attachments: vec![],
             pending: true,
-        };
-        state
-            .write()
-            .messages
-            .entry(channel_id.clone())
-            .or_default()
-            .push(pending);
+            nonce: Some(nonce.clone()),
+        });
     }
-
-    let client = RestClient::new(&token);
-    match client.send_message(&channel_id, &content, &nonce).await {
+    match client.send_message(&channel_id, &content, Some(&nonce)).await {
         Ok(msg) => {
-            // Real MESSAGE_CREATE will replace the pending one via nonce
-            log::debug!("Message sent: {}", msg.id);
+            let mut s = state.write();
+            if let Some(entry) = s.messages.get_mut(&channel_id) {
+                if let Some(pos) = entry.iter().position(|m| m.nonce.as_deref() == Some(&nonce)) {
+                    entry[pos] = msg;
+                } else {
+                    entry.push(msg);
+                }
+            }
         }
         Err(e) => {
-            log::error!("Send failed: {e}");
-            // Remove pending
+            log::warn!("send failed: {e}");
             let mut s = state.write();
-            if let Some(list) = s.messages.get_mut(&channel_id) {
-                list.retain(|m| m.nonce.as_deref() != Some(&nonce));
+            if let Some(entry) = s.messages.get_mut(&channel_id) {
+                entry.retain(|m| m.nonce.as_deref() != Some(&nonce));
             }
-            s.status = format!("Send failed: {e}");
         }
     }
 }
