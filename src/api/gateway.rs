@@ -1,4 +1,5 @@
 use crate::api::rest::RestClient;
+use egui;
 use crate::state::{
     AppState, Channel, Guild, Message, PrivateChannel, TypingIndicator, User,
 };
@@ -74,15 +75,14 @@ async fn connect_and_run(
                 if inflate_buf.len() >= 4
                     && inflate_buf[inflate_buf.len() - 4..] == [0x00, 0x00, 0xff, 0xff]
                 {
-                    let mut decompressed = Vec::with_capacity(inflate_buf.len() * 2);
+                    let mut out = Vec::with_capacity(inflate_buf.len() * 4);
                     inflater.decompress_vec(
                         &inflate_buf,
-                        &mut decompressed,
+                        &mut out,
                         flate2::FlushDecompress::Sync,
                     )?;
                     inflate_buf.clear();
-
-                    serde_json::from_slice(&decompressed)?
+                    serde_json::from_slice(&out)?
                 } else {
                     continue; // wait for more data / flush
                 }
@@ -92,11 +92,9 @@ async fn connect_and_run(
             _ => continue,
         };
 
-        let op = payload["op"].as_u64().unwrap_or(u64::MAX);
-        let s = payload["s"].as_u64();
-
-        if let Some(seq) = s {
-            state.write().sequence = Some(seq);
+        let op = payload["op"].as_u64().unwrap_or(999);
+        if let Some(s) = payload["s"].as_u64() {
+            state.write().sequence = Some(s);
         }
 
         match op {
@@ -107,15 +105,15 @@ async fn connect_and_run(
                     .unwrap_or(41250);
                 log::info!("Hello received, heartbeat interval = {interval} ms");
 
-                // Spawn independent heartbeat task with initial jitter
-                let jitter = (interval as f64 * 0.1 * rand_f64()) as u64;
-                let hb_tx2 = hb_tx.clone();
+                // Spawn heartbeat task with initial jitter
+                let tx = hb_tx.clone();
                 let state_hb = Arc::clone(&state);
                 heartbeat_task = Some(tokio::spawn(async move {
+                    let jitter = (interval as f64 * 0.1 * rand_factor()) as u64;
                     tokio::time::sleep(Duration::from_millis(jitter)).await;
                     loop {
                         let seq = state_hb.read().sequence;
-                        let _ = hb_tx2.send(seq);
+                        let _ = tx.send(seq);
                         tokio::time::sleep(Duration::from_millis(interval)).await;
                     }
                 }));
@@ -137,7 +135,6 @@ async fn connect_and_run(
                             "op": 2,
                             "d": {
                                 "token": s.token,
-                                "capabilities": 16381,
                                 "properties": {
                                     "os": "Windows",
                                     "browser": "Chrome",
@@ -222,6 +219,20 @@ async fn connect_and_run(
     Ok(())
 }
 
+fn rand_factor() -> f64 {
+    // Simple non-crypto jitter factor 0.0..1.0
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mut h = DefaultHasher::new();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .hash(&mut h);
+    (h.finish() % 1000) as f64 / 1000.0
+}
+
 async fn handle_dispatch(
     event: &str,
     d: &Value,
@@ -272,17 +283,14 @@ async fn handle_dispatch(
                     let name = g["name"].as_str().unwrap_or("Unknown").to_string();
                     let icon = g["icon"].as_str().map(str::to_string);
                     let owner_id = g["owner_id"].as_str().map(str::to_string);
-
                     let mut channels = Vec::new();
-                    if let Some(ch_arr) = g["channels"].as_array() {
-                        for c in ch_arr {
+                    if let Some(chs) = g["channels"].as_array() {
+                        for c in chs {
                             if let Ok(ch) = serde_json::from_value::<Channel>(c.clone()) {
                                 channels.push(ch);
                             }
                         }
                     }
-                    channels.sort_by_key(|c| c.position.unwrap_or(0));
-
                     s.guilds.push(Guild {
                         id,
                         name,
@@ -298,42 +306,42 @@ async fn handle_dispatch(
             drop(s);
             request_repaint(ctx_handle);
         }
-        "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-            if let Ok(mut msg) = serde_json::from_value::<Message>(d.clone()) {
-                msg.pending = false;
-                let channel_id = msg.channel_id.clone();
+        "MESSAGE_CREATE" => {
+            if let Ok(msg) = serde_json::from_value::<Message>(d.clone()) {
                 let mut s = state.write();
-
-                let list = s.messages.entry(channel_id.clone()).or_default();
-
-                if event == "MESSAGE_UPDATE" {
-                    if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
-                        *existing = msg;
+                let list = s.messages.entry(msg.channel_id.clone()).or_default();
+                // Replace optimistic pending message if nonce matches
+                if let Some(nonce) = &msg.nonce {
+                    if let Some(pos) = list.iter().position(|m| m.nonce.as_deref() == Some(nonce)) {
+                        list[pos] = msg;
+                    } else {
+                        list.push(msg);
                     }
                 } else {
-                    // Remove any optimistic pending message with matching nonce
-                    if let Some(nonce) = &msg.nonce {
-                        list.retain(|m| m.nonce.as_deref() != Some(nonce));
-                    }
                     list.push(msg);
                 }
-
-                // Keep a reasonable history window
-                if list.len() > 200 {
-                    let drain = list.len() - 200;
-                    list.drain(0..drain);
+                drop(s);
+                request_repaint(ctx_handle);
+            }
+        }
+        "MESSAGE_UPDATE" => {
+            if let Ok(msg) = serde_json::from_value::<Message>(d.clone()) {
+                let mut s = state.write();
+                if let Some(list) = s.messages.get_mut(&msg.channel_id) {
+                    if let Some(pos) = list.iter().position(|m| m.id == msg.id) {
+                        list[pos] = msg;
+                    }
                 }
-
                 drop(s);
                 request_repaint(ctx_handle);
             }
         }
         "MESSAGE_DELETE" => {
             let channel_id = d["channel_id"].as_str().unwrap_or("");
-            let id = d["id"].as_str().unwrap_or("");
+            let message_id = d["id"].as_str().unwrap_or("");
             let mut s = state.write();
             if let Some(list) = s.messages.get_mut(channel_id) {
-                list.retain(|m| m.id != id);
+                list.retain(|m| m.id != message_id);
             }
             drop(s);
             request_repaint(ctx_handle);
@@ -354,10 +362,10 @@ async fn handle_dispatch(
         }
         "CHANNEL_CREATE" => {
             // New DM / Group DM
-            if let Ok(ch) = serde_json::from_value::<PrivateChannel>(d.clone()) {
+            if let Ok(pc) = serde_json::from_value::<PrivateChannel>(d.clone()) {
                 let mut s = state.write();
-                if !s.private_channels.iter().any(|c| c.id == ch.id) {
-                    s.private_channels.insert(0, ch);
+                if !s.private_channels.iter().any(|c| c.id == pc.id) {
+                    s.private_channels.insert(0, pc);
                 }
                 drop(s);
                 request_repaint(ctx_handle);
@@ -373,20 +381,6 @@ fn request_repaint(ctx_handle: &Arc<Mutex<Option<egui::Context>>>) {
     if let Some(ctx) = ctx_handle.lock().as_ref() {
         ctx.request_repaint();
     }
-}
-
-fn rand_f64() -> f64 {
-    // Simple non-crypto jitter
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut h = DefaultHasher::new();
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        .hash(&mut h);
-    (h.finish() % 1000) as f64 / 1000.0
 }
 
 /// Helper used by the UI to fetch history when a channel is selected.

@@ -3,7 +3,7 @@
 
 use crate::api::gateway::{load_channel_history, send_message};
 use crate::state::AppState;
-use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, Vec2};
+use eframe::egui::{self, Color32, RichText, ScrollArea};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ impl eframe::App for DiscordApp {
 
         let state = Arc::clone(&self.state);
 
-        // ── Leftmost rail (68 px) ──────────────────────────────────────────
+        // Leftmost rail (68 px)
         egui::SidePanel::left("rail")
             .exact_width(68.0)
             .resizable(false)
@@ -105,7 +105,7 @@ impl eframe::App for DiscordApp {
                 });
             });
 
-        // ── Channel / DM sidebar (240 px) ──────────────────────────────────
+        // Channel / DM sidebar (240 px)
         egui::SidePanel::left("sidebar")
             .exact_width(240.0)
             .resizable(false)
@@ -115,7 +115,7 @@ impl eframe::App for DiscordApp {
                 let selected_guild = state.read().selected_guild_id.clone();
 
                 if selected_guild.is_none() {
-                    // ── DM list ──────────────────────────────────────
+                    // DM list
                     ui.heading(RichText::new("Direct Messages").size(16.0));
                     ui.add_space(6.0);
                     ui.separator();
@@ -176,7 +176,7 @@ impl eframe::App for DiscordApp {
                         }
                     });
                 } else {
-                    // ── Guild channels ───────────────────────────────────
+                    // Guild channels
                     let guild_name = {
                         let s = state.read();
                         s.guilds
@@ -258,7 +258,7 @@ impl eframe::App for DiscordApp {
                 }
             });
 
-        // ── Bottom user bar ────────────────────────────────────────────
+        // Bottom user bar
         egui::TopBottomPanel::bottom("user_bar")
             .exact_height(52.0)
             .show_separator_line(true)
@@ -297,7 +297,7 @@ impl eframe::App for DiscordApp {
                 });
             });
 
-        // ── Main central panel (messages + input) ──────────────────────────
+        // Main central panel (messages + input)
         egui::CentralPanel::default().show(ctx, |ui| {
             let selected_channel = state.read().selected_channel_id.clone();
 
@@ -327,7 +327,6 @@ impl eframe::App for DiscordApp {
                         .iter()
                         .filter(|t| t.channel_id == channel_id && t.expires_at > now)
                         .filter_map(|t| {
-                            // Try to resolve name from private channels or just show id
                             s.private_channels
                                 .iter()
                                 .flat_map(|pc| pc.recipients.iter())
@@ -344,7 +343,7 @@ impl eframe::App for DiscordApp {
                     }
                 };
 
-                let available_height = ui.available_height() - 80.0; // leave room for input
+                let available_height = ui.available_height() - 80.0;
                 ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .max_height(available_height)
@@ -406,7 +405,6 @@ impl eframe::App for DiscordApp {
                             .hint_text("Message…")
                             .frame(true),
                     );
-                    // Update draft
                     {
                         let mut s = state.write();
                         s.message_draft = draft.clone();
@@ -433,12 +431,10 @@ impl eframe::App for DiscordApp {
                         tokio::spawn(async move {
                             send_message(st, ch, content).await;
                         });
-                        // Keep focus
                         response.request_focus();
                     }
                 });
             } else {
-                // Empty state
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 3.0);
                     ui.heading(
@@ -455,7 +451,6 @@ impl eframe::App for DiscordApp {
             }
         });
 
-        // Continuous low-rate repaint so typing indicators & connection status stay fresh
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
