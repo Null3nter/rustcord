@@ -1,46 +1,43 @@
 # Rustcord
 
-Lightweight native Discord client in pure Rust (egui + tokio). **No Electron.**
+Native Discord client in pure Rust (`egui` + `tokio`). No Electron.
 
-## Login (official OAuth2)
+## Login
 
-Rustcord uses **Discord OAuth2 with PKCE**. You log in on **discord.com** in your browser.
-The app never sees your password — only a scoped access token Discord issues for this application.
+### QR code (recommended)
 
-### One-time setup
+1. Start Rustcord — you see a login screen.
+2. Click **Show QR code**.
+3. Open the **Discord mobile app** → scan the code → confirm **Log In**.
 
-1. Open [Discord Developer Portal](https://discord.com/developers/applications) → **New Application**
-2. **OAuth2 → General** → copy **Client ID**
-3. **OAuth2 → Redirects** → add exactly: `http://127.0.0.1:3847/callback`
-4. Enable **Public Client** (so no client secret is required in the app)
-5. Run Rustcord and paste the Client ID on the login screen  
-   (or set `DISCORD_CLIENT_ID` in the environment)
+Rustcord uses Discord’s official **Remote Auth** protocol. Your password never enters this app; the token is delivered encrypted and stored in the OS keyring (or a locked config file).
 
-### Run
+### Other options
 
-```bash
-export DISCORD_CLIENT_ID="your_application_client_id"
-cargo run --release
-```
+- **Advanced → Sign in with token** — paste a user token (power users).
+- Environment variable `DISCORD_TOKEN` — still works for automation.
 
-Click **Log in with Discord** → browser opens → approve → return to the app.
+### Logout
 
-Tokens are stored under your OS config dir (`~/.config/rustcord/oauth_tokens.json` on Linux).
-
-### Important limits
-
-OAuth tokens are **scoped application tokens**. They are not the same as the full user token the official desktop client uses. Gateway features that require a full user session may be limited; REST calls work for the scopes you requested (`identify`, `guilds` by default).
+Clear the saved session (keyring / config) and restart, or delete `~/.config/rustcord/session.token`.
 
 ## Features
 
-- Official browser OAuth login (PKCE)
+- Official-style QR login (Remote Auth v2)
 - Split-focus chat panes, image viewer, sticky notes, pinable member list
-- Gateway v10 + zlib-stream (best-effort with OAuth)
-- REST v10 with realistic client headers
+- Gateway v10 + zlib-stream, REST v10
 
-## Build artifacts
+## Build
 
-GitHub Actions builds Windows / Linux / macOS binaries on push to `main`.
+```bash
+cargo run --release
+```
+
+GitHub Actions produces Windows / Linux / macOS binaries on push to `main`.
+
+## Disclaimer
+
+Unofficial client. Use at your own risk; respect Discord’s Terms of Service.
 
 ## License
 

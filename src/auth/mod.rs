@@ -1,7 +1,7 @@
-//! Official Discord OAuth2 (authorization code + PKCE).
+//! Authentication: Discord Remote Auth (QR), secure token store.
 
-pub mod oauth;
-mod store;
+pub mod remote_auth;
+pub mod store;
 
-pub use oauth::{start_oauth_login, OAuthTokens, OAuthError};
-pub use store::{load_tokens, save_tokens, clear_tokens};
+pub use remote_auth::{run_remote_auth, RemoteAuthEvent, RemoteAuthError};
+pub use store::{load_token, save_token, clear_token};

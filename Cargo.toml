@@ -1,6 +1,6 @@
 [package]
 name = "rustcord"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight native Discord client in pure Rust (egui + tokio)"
 license = "MIT"
@@ -26,7 +26,17 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
-# Voice optional so CI builds without platform audio libs
+# Remote Auth (QR login)
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+rand = "0.8"
+qrcode = "0.14"
+keyring = "3"
+dirs = "5"
+open = "5"
+urlencoding = "2"
+http = "1"
+
 cpal = { version = "0.15", optional = true }
 opus = { version = "0.3", optional = true }
 
@@ -38,10 +48,3 @@ voice = ["cpal", "opus"]
 lto = true
 codegen-units = 1
 opt-level = 3
-
-# OAuth2 login
-sha2 = "0.10"
-rand = "0.8"
-open = "5"
-urlencoding = "2"
-dirs = "5"
