@@ -1,8 +1,6 @@
 use crate::api::rest::RestClient;
+use crate::state::{AppState, Guild, Message, PrivateChannel, TypingIndicator, User};
 use egui;
-use crate::state::{
-    AppState, Channel, Guild, Message, PrivateChannel, TypingIndicator, User,
-};
 use flate2::Decompress;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -21,9 +19,7 @@ pub async fn run_gateway(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         match connect_and_run(Arc::clone(&state), Arc::clone(&ctx_handle)).await {
-            Ok(()) => {
-                log::info!("Gateway closed cleanly, reconnecting…");
-            }
+            Ok(()) => log::info!("Gateway closed cleanly, reconnecting…"),
             Err(e) => {
                 log::error!("Gateway error: {e}. Reconnecting in 5s…");
                 {
@@ -49,7 +45,6 @@ async fn connect_and_run(
             .unwrap_or_else(|| GATEWAY_URL.to_string())
     };
 
-    // tokio-tungstenite 0.24: pass &str / String, not url::Url
     let (ws_stream, _) = connect_async(url.as_str()).await?;
     let (mut write, mut read) = ws_stream.split();
 
@@ -57,21 +52,13 @@ async fn connect_and_run(
     let mut inflate_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<()>();
-    let mut heartbeat_interval_ms: u64 = 41250;
+    let mut heartbeat_interval_ms: u64 = 41_250;
     let mut sequence: Option<u64> = state.read().sequence;
     let mut session_id = state.read().session_id.clone();
     let token = state.read().token.clone();
 
-    // Identify or Resume
     let identify = if let (Some(sid), Some(seq)) = (session_id.clone(), sequence) {
-        json!({
-            "op": 6,
-            "d": {
-                "token": token,
-                "session_id": sid,
-                "seq": seq
-            }
-        })
+        json!({"op": 6, "d": {"token": token, "session_id": sid, "seq": seq}})
     } else {
         json!({
             "op": 2,
@@ -98,18 +85,21 @@ async fn connect_and_run(
                 match msg {
                     WsMessage::Binary(data) => {
                         inflate_buf.extend_from_slice(&data);
-                        // Z_SYNC_FLUSH trailer
                         if data.len() >= 4 && data[data.len()-4..] == [0x00, 0x00, 0xff, 0xff] {
                             let mut out = Vec::with_capacity(64 * 1024);
-                            let _ = inflater.decompress_vec(&inflate_buf, &mut out, flate2::FlushDecompress::Sync);
+                            let _ = inflater.decompress_vec(
+                                &inflate_buf,
+                                &mut out,
+                                flate2::FlushDecompress::Sync,
+                            );
                             inflate_buf.clear();
                             if let Ok(text) = std::str::from_utf8(&out) {
-                                handle_payload(text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
+                                handle_op(text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
                             }
                         }
                     }
                     WsMessage::Text(text) => {
-                        handle_payload(&text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
+                        handle_op(&text, &state, &ctx_handle, &mut write, &mut sequence, &mut session_id, &mut heartbeat_interval_ms, &hb_tx, &mut identified, &identify).await?;
                     }
                     WsMessage::Close(_) => break,
                     _ => {}
@@ -124,34 +114,29 @@ async fn connect_and_run(
     Ok(())
 }
 
-async fn handle_payload(
+async fn handle_op(
     text: &str,
     state: &Arc<RwLock<AppState>>,
     ctx_handle: &Arc<Mutex<Option<egui::Context>>>,
-    write: &mut (impl SinkExt<WsMessage> + Unpin),
+    write: &mut (impl SinkExt<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
     sequence: &mut Option<u64>,
     session_id: &mut Option<String>,
     heartbeat_interval_ms: &mut u64,
     hb_tx: &mpsc::UnboundedSender<()>,
     identified: &mut bool,
     identify: &Value,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-where
-    <(impl SinkExt<WsMessage> + Unpin) as futures_util::Sink<WsMessage>>::Error: std::error::Error + Send + Sync + 'static,
-{
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let v: Value = serde_json::from_str(text)?;
     if let Some(s) = v["s"].as_u64() {
         *sequence = Some(s);
         state.write().sequence = Some(s);
     }
-    let op = v["op"].as_i64().unwrap_or(-1);
-    match op {
-        10 => { // Hello
-            *heartbeat_interval_ms = v["d"]["heartbeat_interval"].as_u64().unwrap_or(41250);
+    match v["op"].as_i64().unwrap_or(-1) {
+        10 => {
+            *heartbeat_interval_ms = v["d"]["heartbeat_interval"].as_u64().unwrap_or(41_250);
             let interval = *heartbeat_interval_ms;
             let tx = hb_tx.clone();
             tokio::spawn(async move {
-                // jitter
                 tokio::time::sleep(Duration::from_millis(interval / 2)).await;
                 loop {
                     let _ = tx.send(());
@@ -163,7 +148,7 @@ where
                 *identified = true;
             }
         }
-        0 => { // Dispatch
+        0 => {
             let t = v["t"].as_str().unwrap_or("");
             let d = &v["d"];
             match t {
@@ -176,21 +161,21 @@ where
                         *session_id = Some(sid.to_string());
                     }
                     if let Some(url) = d["resume_gateway_url"].as_str() {
-                        s.resume_gateway_url = Some(format!("{url}/?v=10&encoding=json&compress=zlib-stream"));
+                        s.resume_gateway_url =
+                            Some(format!("{url}/?v=10&encoding=json&compress=zlib-stream"));
                     }
                     if let Ok(user) = serde_json::from_value::<User>(d["user"].clone()) {
                         s.user = Some(user);
                     }
-                    if let Ok(pcs) = serde_json::from_value::<Vec<PrivateChannel>>(d["private_channels"].clone()) {
+                    if let Ok(pcs) =
+                        serde_json::from_value::<Vec<PrivateChannel>>(d["private_channels"].clone())
+                    {
                         s.private_channels = pcs;
                     }
                     if let Some(guilds) = d["guilds"].as_array() {
                         s.guilds.clear();
                         for g in guilds {
-                            if let Ok(mut guild) = serde_json::from_value::<Guild>(g.clone()) {
-                                if guild.channels.is_empty() {
-                                    // channels may arrive later via GUILD_CREATE
-                                }
+                            if let Ok(guild) = serde_json::from_value::<Guild>(g.clone()) {
                                 s.guilds.push(guild);
                             }
                         }
@@ -201,8 +186,8 @@ where
                 "GUILD_CREATE" => {
                     if let Ok(guild) = serde_json::from_value::<Guild>(d.clone()) {
                         let mut s = state.write();
-                        if let Some(existing) = s.guilds.iter_mut().find(|g| g.id == guild.id) {
-                            *existing = guild;
+                        if let Some(ex) = s.guilds.iter_mut().find(|g| g.id == guild.id) {
+                            *ex = guild;
                         } else {
                             s.guilds.push(guild);
                         }
@@ -239,7 +224,7 @@ where
                         s.typing.push(TypingIndicator {
                             channel_id: cid.into(),
                             user_id: uid.into(),
-                            timestamp: chrono::Utc::now(),
+                            expires_at: chrono::Utc::now() + chrono::Duration::seconds(10),
                         });
                         drop(s);
                         request_repaint(ctx_handle);
@@ -248,15 +233,13 @@ where
                 _ => {}
             }
         }
-        7 => { // Reconnect
-            return Err("server requested reconnect".into());
-        }
-        9 => { // Invalid session
+        7 => return Err("server requested reconnect".into()),
+        9 => {
             state.write().session_id = None;
             state.write().sequence = None;
             return Err("invalid session".into());
         }
-        11 => {} // Heartbeat ACK
+        11 => {}
         _ => {}
     }
     Ok(())
@@ -289,15 +272,10 @@ pub async fn load_channel_history(
     }
 }
 
-pub async fn send_message(
-    state: Arc<RwLock<AppState>>,
-    channel_id: String,
-    content: String,
-) {
+pub async fn send_message(state: Arc<RwLock<AppState>>, channel_id: String, content: String) {
     let token = state.read().token.clone();
     let client = RestClient::new(&token);
     let nonce = uuid::Uuid::new_v4().to_string();
-    // Optimistic
     {
         let mut s = state.write();
         let author = s.user.clone().unwrap_or(User {
@@ -318,6 +296,7 @@ pub async fn send_message(
             attachments: vec![],
             pending: true,
             nonce: Some(nonce.clone()),
+            referenced_message: None,
         });
     }
     match client.send_message(&channel_id, &content, Some(&nonce)).await {
