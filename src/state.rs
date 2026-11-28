@@ -28,8 +28,6 @@ pub struct Guild {
     pub icon: Option<String>,
     pub owner_id: Option<String>,
     pub channels: Vec<Channel>,
-    #[serde(default)]
-    pub members: Vec<GuildMember>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
