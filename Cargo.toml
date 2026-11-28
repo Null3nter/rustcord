@@ -1,6 +1,6 @@
 [package]
 name = "rustcord"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight native Discord client in pure Rust (egui + tokio)"
 license = "MIT"
@@ -24,11 +24,15 @@ thiserror = "1"
 parking_lot = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
-# Voice / audio (Phase 3 scaffolding)
-cpal = "0.15"
-opus = "0.3"
-# openmls and dave bindings can be added when fully implementing DAVE
+# Voice optional so CI builds without platform audio libs
+cpal = { version = "0.15", optional = true }
+opus = { version = "0.3", optional = true }
+
+[features]
+default = []
+voice = ["cpal", "opus"]
 
 [profile.release]
 lto = true
