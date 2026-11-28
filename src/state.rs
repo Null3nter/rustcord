@@ -2,6 +2,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+fn deserialize_nonce<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -27,6 +41,7 @@ pub struct Guild {
     pub name: String,
     pub icon: Option<String>,
     pub owner_id: Option<String>,
+    #[serde(default)]
     pub channels: Vec<Channel>,
 }
 
@@ -54,11 +69,15 @@ pub struct Message {
     pub id: String,
     pub channel_id: String,
     pub author: User,
+    #[serde(default)]
     pub content: String,
     pub timestamp: DateTime<Utc>,
     pub edited_timestamp: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_nonce")]
     pub nonce: Option<String>,
+    #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
+    #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub pending: bool,
@@ -69,6 +88,7 @@ pub struct Attachment {
     pub id: String,
     pub filename: String,
     pub url: String,
+    #[serde(default)]
     pub size: u64,
     pub content_type: Option<String>,
     #[serde(default)]
@@ -106,7 +126,7 @@ pub struct StickyNote {
     pub open: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatPane {
     pub channel_id: Option<String>,
     pub draft: String,
