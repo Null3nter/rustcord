@@ -313,7 +313,7 @@ impl DiscordApp {
                 Color32::from_rgb(30, 31, 34)
             })
             .stroke(egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if focused {
                     Color32::from_rgb(88, 101, 242)
                 } else {
