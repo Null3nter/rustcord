@@ -1,12 +1,10 @@
 name: Build Rustcord
 
+# Do NOT run on every push — only manual dispatch or version tags.
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 env:
   CARGO_TERM_COLOR: always

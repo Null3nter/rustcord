@@ -258,7 +258,8 @@ pub async fn load_channel_history(
 ) {
     let token = state.read().token.clone();
     let client = RestClient::new(&token);
-    match client.get_messages(&channel_id, before.as_deref(), 50).await {
+    // Signature: get_messages(channel_id, limit, before)
+    match client.get_messages(&channel_id, 50, before.as_deref()).await {
         Ok(msgs) => {
             let mut s = state.write();
             let entry = s.messages.entry(channel_id).or_default();
@@ -299,7 +300,8 @@ pub async fn send_message(state: Arc<RwLock<AppState>>, channel_id: String, cont
             referenced_message: None,
         });
     }
-    match client.send_message(&channel_id, &content, Some(&nonce)).await {
+    // Signature: send_message(channel_id, content, nonce: &str)
+    match client.send_message(&channel_id, &content, &nonce).await {
         Ok(msg) => {
             let mut s = state.write();
             if let Some(entry) = s.messages.get_mut(&channel_id) {
