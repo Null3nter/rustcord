@@ -26,6 +26,7 @@ Clear the saved session (keyring / config) and restart, or delete `~/.config/rus
 - Official-style QR login (Remote Auth v2)
 - Split-focus chat panes, image viewer, sticky notes, pinable member list
 - Gateway v10 + zlib-stream, REST v10
+- Voice (scaffolding; full DAVE E2EE + audio pipeline in progress)
 
 ## Build
 
@@ -33,7 +34,7 @@ Clear the saved session (keyring / config) and restart, or delete `~/.config/rus
 cargo run --release
 ```
 
-GitHub Actions produces Windows / Linux / macOS binaries on push to `main`.
+GitHub Actions produces Windows / Linux / macOS binaries on version tags (`v*`) or via manual workflow dispatch.
 
 ## Disclaimer
 
