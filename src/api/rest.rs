@@ -1,4 +1,4 @@
-use crate::state::{Message, User};
+use crate::state::{Channel, Guild, Message, PrivateChannel, User};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::json;
@@ -140,6 +140,42 @@ impl RestClient {
         }
 
         Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn get_json(&self, path: &str) -> Result<String, RestError> {
+        let url = format!("{API_BASE}{path}");
+        let resp = self
+            .client
+            .get(&url)
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await?;
+        if !(200..300).contains(&status) {
+            return Err(RestError::Api { status, body });
+        }
+        Ok(body)
+    }
+
+    /// GET /users/@me/guilds — summary guild objects (no channels).
+    pub async fn get_guilds(&self) -> Result<Vec<Guild>, RestError> {
+        let body = self.get_json("/users/@me/guilds").await?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// GET /users/@me/channels — DM and group DM channels.
+    pub async fn get_private_channels(&self) -> Result<Vec<PrivateChannel>, RestError> {
+        let body = self.get_json("/users/@me/channels").await?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// GET /guilds/{id}/channels — text/voice/category channels of a guild.
+    pub async fn get_guild_channels(&self, guild_id: &str) -> Result<Vec<Channel>, RestError> {
+        let body = self
+            .get_json(&format!("/guilds/{guild_id}/channels"))
+            .await?;
+        Ok(serde_json::from_str(&body)?)
     }
 
     pub async fn get_current_user(&self) -> Result<User, RestError> {

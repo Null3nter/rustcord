@@ -51,6 +51,23 @@ impl LoginScreen {
     pub fn is_done(&self) -> bool { self.completed_token.is_some() }
     pub fn take_token(&mut self) -> Option<String> { self.completed_token.take() }
 
+    /// Fresh login screen that ignores any stored token — used after logout
+    /// so the user can sign in with a different account.
+    pub fn new_fresh() -> Self {
+        Self {
+            phase: Phase::Idle,
+            status: "Sign in with a different account".into(),
+            scanned_name: None,
+            manual_token: String::new(),
+            show_manual: false,
+            result: Arc::new(Mutex::new(None)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            qr_url: None,
+            qr_texture: None,
+            completed_token: None,
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         self.poll_events(ctx);
         let mut visuals = egui::Visuals::dark();

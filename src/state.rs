@@ -141,6 +141,20 @@ pub struct AppState {
     pub resume_gateway_url: Option<String>,
     pub sequence: Option<u64>,
 
+    /// Set by the UI when the user logs out; the gateway task observes this
+    /// and stops its reconnect loop so the runtime can be shut down.
+    pub logout_requested: bool,
+
+    /// Inline confirmation state for the Log out button in the user bar.
+    pub show_logout_confirm: bool,
+
+    /// WebSocket close codes reported by Discord (e.g. 4004 disallowed intent).
+    /// Created lazily by the gateway task; `Arc` so it survives Default.
+    pub close_codes:
+        Option<std::sync::Arc<tokio::sync::mpsc::UnboundedSender<u16>>>,
+    pub close_rx:
+        Option<std::sync::Arc<parking_lot::Mutex<tokio::sync::mpsc::UnboundedReceiver<u16>>>>,
+
     pub selected_guild_id: Option<String>,
     pub selected_channel_id: Option<String>,
 
