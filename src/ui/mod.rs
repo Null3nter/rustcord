@@ -11,22 +11,42 @@ use std::sync::Arc;
 
 pub struct DiscordApp {
     state: Arc<RwLock<AppState>>,
+    rt: tokio::runtime::Handle,
     last_history_request: Option<String>,
     image_textures: HashMap<String, TextureHandle>,
     pending_fetches: HashSet<String>,
+    /// Set by the user-bar Log out button; consumed by RootApp.
+    pub logout_requested: bool,
 }
 
 impl DiscordApp {
     pub fn new(state: Arc<RwLock<AppState>>, _cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_after_login(state)
-    }
-
-    pub fn new_after_login(state: Arc<RwLock<AppState>>) -> Self {
+        // Kept for API compatibility; without a runtime handle there is
+        // nothing to spawn onto, so fall back to blocking REST loads.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt.handle().clone();
+        std::mem::forget(rt);
         Self {
             state,
+            rt: handle,
             last_history_request: None,
             image_textures: HashMap::new(),
             pending_fetches: HashSet::new(),
+            logout_requested: false,
+        }
+    }
+
+    pub fn new_after_login(state: Arc<RwLock<AppState>>, rt: tokio::runtime::Handle) -> Self {
+        Self {
+            state,
+            rt,
+            last_history_request: None,
+            image_textures: HashMap::new(),
+            pending_fetches: HashSet::new(),
+            logout_requested: false,
         }
     }
 
@@ -40,7 +60,7 @@ impl DiscordApp {
             self.last_history_request = Some(channel_id.to_string());
             let st = Arc::clone(&self.state);
             let id = channel_id.to_string();
-            tokio::spawn(async move {
+            self.rt.spawn(async move {
                 load_channel_history(st, id, None).await;
             });
         }
@@ -262,6 +282,30 @@ impl eframe::App for DiscordApp {
                         .map(AppState::display_name)
                         .unwrap_or_else(|| "…".into());
                     ui.label(RichText::new(name).strong());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let logout_open = state.read().show_logout_confirm;
+                        if !logout_open {
+                            if ui
+                                .button(
+                                    RichText::new("Log out")
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(237, 66, 69)),
+                                )
+                                .clicked()
+                            {
+                                state.write().show_logout_confirm = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("Log out of this account?").size(12.0));
+                            if ui.button("Yes, log out").clicked() {
+                                self.logout_requested = true;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                state.write().show_logout_confirm = false;
+                            }
+                        }
+                    });
                 });
             });
 
@@ -403,7 +447,7 @@ impl DiscordApp {
                     }
                     let st = Arc::clone(state);
                     let cid = channel_id.clone();
-                    tokio::spawn(async move {
+                    self.rt.spawn(async move {
                         send_message(st, cid, content).await;
                     });
                 }

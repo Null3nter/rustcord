@@ -12,6 +12,7 @@ use tokio::runtime::Runtime;
 use ui::login::LoginScreen;
 use ui::warning::WarningScreen;
 
+
 enum Stage {
     /// Mandatory disclaimer — must accept before anything else
     Warning(WarningScreen),
@@ -22,7 +23,22 @@ enum Stage {
 struct RootApp {
     stage: Stage,
     ctx_handle: Arc<Mutex<Option<egui::Context>>>,
-    _rt: Option<Runtime>,
+    rt_handle: Option<tokio::runtime::Handle>,
+    net: Option<(
+        Runtime,
+        std::thread::JoinHandle<()>,
+        Arc<RwLock<AppState>>,
+    )>,
+}
+
+impl Drop for RootApp {
+    fn drop(&mut self) {
+        // Best-effort cleanup if the window is closed while logged in.
+        if let Some((rt, _, state)) = self.net.take() {
+            state.write().logout_requested = true;
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl RootApp {
@@ -32,11 +48,17 @@ impl RootApp {
         Self {
             stage: Stage::Warning(WarningScreen::new()),
             ctx_handle,
-            _rt: None,
+            rt_handle: None,
+            net: None,
         }
     }
 
     fn start_login(&mut self) {
+        // If a token is already stored, skip straight into the app.
+        if let Some(token) = crate::auth::load_token() {
+            self.enter_main(token);
+            return;
+        }
         let mut login = LoginScreen::new();
         if login.is_done() {
             if let Some(token) = login.take_token() {
@@ -53,16 +75,30 @@ impl RootApp {
         let state_net = Arc::clone(&state);
         let ctx_net = Arc::clone(&self.ctx_handle);
         let handle = rt.handle().clone();
-        std::thread::spawn(move || {
+        self.rt_handle = Some(handle.clone());
+        let joiner = std::thread::spawn(move || {
             handle.block_on(async move {
                 if let Err(e) = api::gateway::run_gateway(state_net, ctx_net).await {
                     log::error!("Gateway terminated: {e}");
                 }
             });
         });
-        let app = ui::DiscordApp::new_after_login(state);
-        self._rt = Some(rt);
+        let app = ui::DiscordApp::new_after_login(Arc::clone(&state), handle);
+        self.net = Some((rt, joiner, state));
         self.stage = Stage::Main(app);
+    }
+
+    /// Tear down the network runtime, forget the saved token and go back to
+    /// the login screen so another account can be used without restarting.
+    fn do_logout(&mut self) {
+        if let Some((rt, joiner, state)) = self.net.take() {
+            state.write().logout_requested = true;
+            rt.shutdown_background();
+            let _ = joiner; // don't block the UI thread on the gateway task
+        }
+        self.rt_handle = None;
+        crate::auth::clear_token();
+        self.stage = Stage::Login(LoginScreen::new_fresh());
     }
 }
 
@@ -84,7 +120,12 @@ impl eframe::App for RootApp {
                     }
                 }
             }
-            Stage::Main(app) => app.update(ctx, frame),
+            Stage::Main(app) => {
+                app.update(ctx, frame);
+                if app.logout_requested.take() {
+                    self.do_logout();
+                }
+            }
         }
     }
 }
