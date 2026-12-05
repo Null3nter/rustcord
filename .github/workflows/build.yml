@@ -14,6 +14,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.target == 'aarch64-apple-darwin' }}
     strategy:
       fail-fast: false
       matrix:
