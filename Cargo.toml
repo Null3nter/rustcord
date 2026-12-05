@@ -31,7 +31,7 @@ sha2 = "0.10"
 rand = "0.8"
 qrcode = "0.14"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-dirs = "5"
+dirs = "7"
 http = "1"
 
 cpal = { version = "0.15", optional = true }
