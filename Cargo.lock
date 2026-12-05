@@ -3163,7 +3163,7 @@ dependencies = [
  "opus",
  "parking_lot",
  "qrcode",
- "rand 0.8.8",
+ "rand 0.10.4",
  "reqwest",
  "rsa",
  "serde",
